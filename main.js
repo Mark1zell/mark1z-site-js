@@ -1,5 +1,3 @@
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script>
 (function () {
   const OWNER_UID = '8365dfe0-74c7-4443-9e3d-22de6fd10050';
   const SUPABASE_URL = 'https://jtokctxkrojiggjckwfn.supabase.co';
@@ -3793,4 +3791,3 @@
     ]);
   })();
 })();
-</script>
