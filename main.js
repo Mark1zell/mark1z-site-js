@@ -1,9 +1,15 @@
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script>
 (function () {
   const OWNER_UID = '8365dfe0-74c7-4443-9e3d-22de6fd10050';
   const SUPABASE_URL = 'https://jtokctxkrojiggjckwfn.supabase.co';
   const SUPABASE_KEY = 'sb_publishable_jDgy-GUNpSSnPjsp2FQXAA_-m5NIehW';
+
+  const SUPPORT_CHAT_IDENTITY = {
+    id: 'support_mark1z_design',
+    username: 'Mark1z Design',
+    avatar_url: '',
+    bio: 'Официальный чат Mark1z Design',
+    is_virtual_support: true
+  };
 
   if (!window.supabase) {
     console.error('Supabase script not loaded');
@@ -211,6 +217,10 @@
   const aboutTabs = $$('[data-about-tab]');
   const aboutPanels = $$('[data-about-panel]');
 
+  // Не ломает сайт, если кнопок для голосовых пока нет в HTML
+  const messengerVoiceBtn = $('#mkzMessengerVoiceBtn');
+  const messengerVoiceStopBtn = $('#mkzMessengerVoiceStopBtn');
+
   const state = {
     currentSession: null,
     currentProfile: null,
@@ -255,7 +265,11 @@
     messengerPollingTimer: null,
     knownMessageIds: new Set(),
     notificationsReady: false,
-    initialMessagesHydrated: false
+    initialMessagesHydrated: false,
+
+    mediaRecorder: null,
+    mediaChunks: [],
+    voiceStream: null
   };
 
   function escapeHtml(value) {
@@ -342,6 +356,17 @@
     return !!(state.currentSession?.user?.id === OWNER_UID);
   }
 
+  function isSupportConversation(conversationId) {
+    return String(conversationId) === String(state.supportConversationId);
+  }
+
+  function getMessageAuthorIdentity(message) {
+    if (message?.sender_mode === 'support_brand') {
+      return SUPPORT_CHAT_IDENTITY;
+    }
+    return getProfileByUserId(message.user_id);
+  }
+
   function setButtonState(button, loading, loadingText, defaultText) {
     if (!button) return;
     button.disabled = loading;
@@ -353,6 +378,9 @@
     if (avatarUrl) {
       el.style.backgroundImage = `url('${avatarUrl}')`;
       el.textContent = '';
+      el.style.backgroundSize = 'cover';
+      el.style.backgroundPosition = 'center';
+      el.style.backgroundRepeat = 'no-repeat';
     } else {
       el.style.backgroundImage = '';
       el.textContent = getInitial(name, 'Г');
@@ -360,14 +388,17 @@
   }
 
   function buildPublicUserCode(profile, userId) {
-    if (String(userId) === String(OWNER_UID)) return '#Mark1z';
-    const existing = String(profile?.public_id || profile?.user_code || '').trim();
-    if (existing) return existing.startsWith('#') ? existing : '#' + existing;
-    const digits = String(userId || '').replace(/\D/g, '');
-    return '#' + (digits.slice(-7).padStart(7, '0') || '0000001');
-  }
+  if (String(userId) === String(OWNER_UID)) return '#Mark1z';
+
+  const existing = String(profile?.public_id || profile?.user_code || '').trim();
+  if (existing) return existing.startsWith('#') ? existing : '#' + existing;
+
+  const digits = String(userId || '').replace(/\D/g, '');
+  return '#' + (digits.slice(-6).padStart(6, '0') || '000001');
+}
 
   function getProfileByUserId(userId) {
+    if (String(userId) === String(SUPPORT_CHAT_IDENTITY.id)) return SUPPORT_CHAT_IDENTITY;
     if (String(state.currentProfile?.id) === String(userId)) return state.currentProfile;
     const fromSearch = state.peopleSearchResults.find(p => String(p.id) === String(userId));
     if (fromSearch) return fromSearch;
@@ -396,6 +427,7 @@
 
   function getVisibleLastSeen(profile) {
     if (!profile) return 'Не в сети';
+    if (profile.is_virtual_support) return 'Официальный чат';
     if (profile.is_online) return 'В сети';
     if (!isProfileFieldVisible(profile, 'show_last_seen')) return 'Статус скрыт';
     return formatLastSeen(profile.last_seen_at);
@@ -459,7 +491,7 @@
 
     popupReviewContent.innerHTML = `
       <div class="mkz-popup-review__top">
-        <div class="mkz-review-author__avatar" style="${avatarUrl ? `background-image:url('${avatarUrl}')` : ''}">
+        <div class="mkz-review-author__avatar" style="${avatarUrl ? `background-image:url('${avatarUrl}');background-size:cover;background-position:center;` : ''}">
           ${avatarUrl ? '' : getInitial(review.profile?.username, 'Г')}
         </div>
         <div>
@@ -518,7 +550,12 @@
     }
 
     const file = state.pendingMessengerAttachment.file;
-    const label = state.pendingMessengerAttachment.kind === 'image' ? 'Фото' : 'Файл';
+    const label = state.pendingMessengerAttachment.kind === 'image'
+      ? 'Фото'
+      : state.pendingMessengerAttachment.kind === 'voice'
+      ? 'Голосовое'
+      : 'Файл';
+
     messengerAttachMeta.textContent = `${label}: ${file.name}`;
   }
 
@@ -602,8 +639,8 @@
 
       const payload = {
         id: userId,
-        username: existing?.username || fallbackName,
-        full_name: existing?.full_name || fallbackName,
+        username: baseData?.username ?? existing?.username ?? fallbackName,
+        full_name: baseData?.username ?? existing?.full_name ?? fallbackName,
         phone: baseData?.phone ?? existing?.phone ?? '',
         avatar_url: baseData?.avatar_url ?? existing?.avatar_url ?? '',
         email: state.currentSession.user.email || existing?.email || '',
@@ -619,7 +656,11 @@
         show_last_seen: existing?.show_last_seen ?? true
       };
 
-      await supabaseClient.from('profiles').upsert(payload, { onConflict: 'id' });
+      const { error } = await supabaseClient.from('profiles').upsert(payload, { onConflict: 'id' });
+      if (error) {
+        console.error('ensureProfileForCurrentUser upsert error', error);
+      }
+
       const afterInsert = await readProfileByUserId(userId);
       state.currentProfile = afterInsert || payload;
       return state.currentProfile;
@@ -684,7 +725,11 @@
 
   async function cacheProfiles() {
     try {
-      const { data } = await supabaseClient.from('profiles').select('*').order('created_at', { ascending: false });
+      const { data } = await supabaseClient
+        .from('profiles')
+        .select('*')
+        .order('created_at', { ascending: false });
+
       state.allProfilesCache = data || [];
     } catch {
       state.allProfilesCache = [];
@@ -882,7 +927,7 @@
         return `
           <article class="mkz-review-card" data-review-id="${item.id}">
             <div class="mkz-review-author">
-              <button class="mkz-review-author__avatar" type="button" data-open-profile="${item.user_id}" style="${avatarUrl ? `background-image:url('${avatarUrl}')` : ''}">
+              <button class="mkz-review-author__avatar" type="button" data-open-profile="${item.user_id}" style="${avatarUrl ? `background-image:url('${avatarUrl}');background-size:cover;background-position:center;` : ''}">
                 ${avatarUrl ? '' : getInitial(item.profile?.username, 'П')}
               </button>
               <div>
@@ -895,10 +940,7 @@
             ${imageUrl ? `<div class="mkz-review-card__image"><img src="${imageUrl}" alt="Отзыв" data-zoom-image="${imageUrl}" data-zoom-title="${username}"></div>` : ''}
 
             <div class="mkz-review-actions">
-              <button
-                class="mkz-like ${likedByUser ? 'is-active is-liked' : ''}"
-                type="button"
-                data-like-id="${item.id}">
+              <button class="mkz-like ${likedByUser ? 'is-active is-liked' : ''}" type="button" data-like-id="${item.id}">
                 ❤️ ${likesCount}
               </button>
               <div class="mkz-review-card__date">${formatDateTime(item.created_at)}</div>
@@ -1063,60 +1105,60 @@
   }
 
   async function searchPeople(query = '') {
-    try {
-      if (!peopleSearchResults) return;
+  try {
+    if (!peopleSearchResults) return;
 
-      await cacheProfiles();
+    await cacheProfiles();
 
-      let list = [...state.allProfilesCache];
-      const prepared = String(query || peopleSearchInput?.value || '').trim().toLowerCase();
+    let list = [...state.allProfilesCache];
+    const prepared = String(query || peopleSearchInput?.value || '').trim().toLowerCase();
 
-      if (prepared) {
-        list = list.filter(profile => {
-          const username = String(profile.username || '').toLowerCase();
-          const publicId = String(buildPublicUserCode(profile, profile.id) || '').toLowerCase();
-          return username.includes(prepared) || publicId.includes(prepared);
-        });
-      }
-
-      state.peopleSearchResults = list;
-
-      if (!list.length) {
-        peopleSearchResults.innerHTML = '<div class="mkz-card"><p>Никого не найдено.</p></div>';
-        return;
-      }
-
-      peopleSearchResults.innerHTML = list.map(profile => {
-        const avatarUrl = safeUrl(profile.avatar_url || '');
-        const name = safeText(profile.username || 'Пользователь', 'Пользователь');
-        const publicId = buildPublicUserCode(profile, profile.id);
-        const lastSeen = getVisibleLastSeen(profile);
-
-        return `
-          <button class="mkz-card mkz-card--hover mkz-person-card" type="button" data-open-profile="${profile.id}">
-            <div class="mkz-person-card__top">
-              <div class="mkz-person-card__avatar" style="${avatarUrl ? `background-image:url('${avatarUrl}')` : ''}">
-                ${avatarUrl ? '' : getInitial(profile.username, 'U')}
-              </div>
-              <div class="mkz-person-card__meta">
-                <div class="mkz-person-card__name">${name}</div>
-                <div class="mkz-person-card__id">${publicId}</div>
-                <div class="mkz-person-card__status">${lastSeen}</div>
-              </div>
-            </div>
-          </button>
-        `;
-      }).join('');
-
-      $$('[data-open-profile]', peopleSearchResults).forEach(btn => {
-        btn.addEventListener('click', async () => {
-          await openPublicProfile(btn.dataset.openProfile);
-        });
+    if (prepared) {
+      list = list.filter(profile => {
+        const username = String(profile.username || '').toLowerCase();
+        const publicId = String(buildPublicUserCode(profile, profile.id) || '').toLowerCase();
+        return username.includes(prepared) || publicId.includes(prepared);
       });
-    } catch (err) {
-      console.error('searchPeople error', err);
     }
+
+    state.peopleSearchResults = list;
+
+    if (!list.length) {
+      peopleSearchResults.innerHTML = '<div class="mkz-card"><p>Никого не найдено.</p></div>';
+      return;
+    }
+
+    peopleSearchResults.innerHTML = list.map(profile => {
+      const avatarUrl = safeUrl(profile.avatar_url || '');
+      const name = safeText(profile.username || 'Пользователь', 'Пользователь');
+      const publicId = buildPublicUserCode(profile, profile.id);
+      const lastSeen = getVisibleLastSeen(profile);
+
+      return `
+        <button class="mkz-person-card" type="button" data-open-profile="${profile.id}">
+          <div class="mkz-person-card__top">
+            <div class="mkz-person-card__avatar" style="${avatarUrl ? `background-image:url('${avatarUrl}');` : ''}">
+              ${avatarUrl ? '' : getInitial(profile.username, 'U')}
+            </div>
+            <div class="mkz-person-card__meta">
+              <div class="mkz-person-card__name">${name}</div>
+              <div class="mkz-person-card__id">${publicId}</div>
+              <div class="mkz-person-card__status">${lastSeen}</div>
+            </div>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    $$('[data-open-profile]', peopleSearchResults).forEach(btn => {
+      btn.addEventListener('click', async () => {
+        await openPublicProfile(btn.dataset.openProfile);
+      });
+    });
+  } catch (err) {
+    console.error('searchPeople error', err);
   }
+}
 
   async function openPublicProfile(userId) {
     try {
@@ -1224,13 +1266,13 @@
 
       state.knownMessageIds.add(key);
 
-      if (String(message.user_id) === String(state.currentSession.user.id)) return;
+      if (String(message.user_id) === String(state.currentSession.user.id) && message.sender_mode !== 'support_brand') return;
 
       if ('Notification' in window && Notification.permission === 'granted') {
-        const author = getProfileByUserId(message.user_id);
         const conversation = state.conversations.find(c => String(c.id) === String(message.conversation_id));
+        const author = getMessageAuthorIdentity(message);
         const title = conversation?.is_support
-          ? 'Новое сообщение от Mark1z'
+          ? 'Новое сообщение от Mark1z Design'
           : `Новое сообщение от ${author?.username || 'Пользователя'}`;
 
         if (document.hidden || String(state.currentConversationId) !== String(message.conversation_id)) {
@@ -1307,12 +1349,14 @@
       {
         conversation_id: conversationId,
         user_id: OWNER_UID,
-        text: 'Привет! Это чат Mark1z Design.'
+        sender_mode: 'support_brand',
+        text: 'Привет! Это официальный чат Mark1z Design.'
       },
       {
         conversation_id: conversationId,
         user_id: OWNER_UID,
-        text: 'Напишите сообщение и оставьте контакты для связи, чтобы дизайнер мог быстро с вами связаться.'
+        sender_mode: 'support_brand',
+        text: 'Напишите сообщение, прикрепите фото, файл или голосовое — и вам ответят.'
       }
     ]);
 
@@ -1334,7 +1378,7 @@
     const { data: newConversation, error } = await supabaseClient
       .from('conversations')
       .insert({
-        title: 'Чат с Mark1z',
+        title: 'Mark1z Design',
         is_support: true,
         created_by: OWNER_UID,
         updated_at: new Date().toISOString()
@@ -1357,43 +1401,65 @@
   }
 
   async function findOrCreateDirectConversation(otherUserId) {
-    if (!state.currentSession?.user) return null;
+  if (!state.currentSession?.user) return null;
 
-    await fetchMessengerData();
+  await fetchMessengerData();
 
-    const myId = String(state.currentSession.user.id);
-    const targetId = String(otherUserId);
+  const myId = String(state.currentSession.user.id);
+  const targetId = String(otherUserId);
 
-    const possible = state.conversations.find(conv => {
-      const members = state.conversationMembers
-        .filter(m => String(m.conversation_id) === String(conv.id))
-        .map(m => String(m.user_id));
-      return !conv.is_support && members.length === 2 && members.includes(myId) && members.includes(targetId);
-    });
+  const possible = state.conversations.find(conv => {
+    if (conv.is_support) return false;
 
-    if (possible) return possible.id;
+    const members = state.conversationMembers
+      .filter(m => String(m.conversation_id) === String(conv.id))
+      .map(m => String(m.user_id));
 
-    const { data: newConversation, error } = await supabaseClient
-      .from('conversations')
-      .insert({
-        title: 'Личный чат',
-        is_support: false,
-        created_by: state.currentSession.user.id,
-        updated_at: new Date().toISOString()
-      })
-      .select('*')
-      .maybeSingle();
+    return members.length === 2 && members.includes(myId) && members.includes(targetId);
+  });
 
-    if (error || !newConversation) return null;
+  if (possible) return possible.id;
 
-    await supabaseClient.from('conversation_members').insert([
-      { conversation_id: newConversation.id, user_id: state.currentSession.user.id, last_read_at: new Date().toISOString() },
-      { conversation_id: newConversation.id, user_id: otherUserId, last_read_at: null }
-    ]);
+  const { data: newConversation, error } = await supabaseClient
+    .from('conversations')
+    .insert({
+      title: 'Личный чат',
+      is_direct: true,
+      is_support: false,
+      created_by: state.currentSession.user.id,
+      updated_at: new Date().toISOString()
+    })
+    .select('*')
+    .single();
 
-    return newConversation.id;
+  if (error || !newConversation) {
+    console.error('create conversation error', error);
+    return null;
   }
 
+  const { error: membersError } = await supabaseClient
+    .from('conversation_members')
+    .insert([
+      {
+        conversation_id: newConversation.id,
+        user_id: state.currentSession.user.id,
+        last_read_at: new Date().toISOString()
+      },
+      {
+        conversation_id: newConversation.id,
+        user_id: otherUserId,
+        last_read_at: null
+      }
+    ]);
+
+  if (membersError) {
+    console.error('create conversation members error', membersError);
+    return null;
+  }
+
+  await fetchMessengerData();
+  return newConversation.id;
+}
   function getConversationPeer(conversationId) {
     const members = state.conversationMembers.filter(m => String(m.conversation_id) === String(conversationId));
     const peer = members.find(m => String(m.user_id) !== String(state.currentSession?.user?.id));
@@ -1422,25 +1488,32 @@
     const lastReadAt = member?.last_read_at ? new Date(member.last_read_at).getTime() : 0;
 
     return state.conversationMessages.filter(message => {
+      const isMineStandard = String(message.user_id) === String(state.currentSession?.user?.id) && message.sender_mode !== 'support_brand';
       return (
         String(message.conversation_id) === String(conversationId) &&
-        String(message.user_id) !== String(state.currentSession?.user?.id) &&
+        !isMineStandard &&
         new Date(message.created_at).getTime() > lastReadAt
       );
     }).length;
   }
 
   function renderConversationMessage(message) {
-    const isMine = String(message.user_id) === String(state.currentSession?.user?.id);
-    const author = getProfileByUserId(message.user_id);
+    const isMine =
+      (String(message.user_id) === String(state.currentSession?.user?.id) && message.sender_mode !== 'support_brand') ||
+      (isOwner() && isSupportConversation(message.conversation_id) && message.sender_mode === 'support_brand');
+
+    const author = getMessageAuthorIdentity(message);
     const authorName = safeText(author?.username || (isMine ? 'Вы' : 'Пользователь'), 'Пользователь');
 
     const attachmentUrl = safeUrl(message.attachment_url || '');
     const attachmentName = safeText(message.attachment_name || 'Файл', 'Файл');
     const attachmentType = String(message.attachment_type || '').toLowerCase();
     const isImage = attachmentUrl && attachmentType.startsWith('image/');
+    const isAudio = attachmentUrl && attachmentType.startsWith('audio/');
 
-    const canModerate = isMine || isOwner();
+    const canModerate =
+      (String(message.user_id) === String(state.currentSession?.user?.id) && message.sender_mode !== 'support_brand') ||
+      (isOwner() && isSupportConversation(message.conversation_id));
 
     return `
       <div class="mkz-message-row ${isMine ? 'mkz-message-row--me' : 'mkz-message-row--them'}">
@@ -1460,7 +1533,16 @@
             </div>
           ` : ''}
 
-          ${attachmentUrl && !isImage ? `
+          ${isAudio ? `
+            <div class="mkz-message-bubble__audio">
+              <audio controls src="${attachmentUrl}"></audio>
+              <div style="margin-top:8px;">
+                <a href="${attachmentUrl}" target="_blank" rel="noopener noreferrer" download="${attachmentName}">Скачать аудио</a>
+              </div>
+            </div>
+          ` : ''}
+
+          ${attachmentUrl && !isImage && !isAudio ? `
             <div class="mkz-message-bubble__file">
               <span>${attachmentName}</span>
               <a href="${attachmentUrl}" target="_blank" rel="noopener noreferrer" download="${attachmentName}">
@@ -1473,7 +1555,6 @@
 
           ${canModerate ? `
             <div class="mkz-review-admin" style="margin-top:10px;">
-              ${isMine ? `<button class="mkz-btn mkz-btn--ghost" type="button" data-edit-message="${message.id}">Редактировать</button>` : ''}
               <button class="mkz-btn mkz-btn--danger" type="button" data-delete-message="${message.id}">Удалить</button>
             </div>
           ` : ''}
@@ -1499,16 +1580,15 @@
     const supportConv = state.conversations.find(c => String(c.id) === String(state.supportConversationId));
 
     if (pinnedOwnerChatBtn && supportConv) {
-      const ownerProfile = getProfileByUserId(OWNER_UID);
       const supportMessages = state.conversationMessages.filter(
         m => String(m.conversation_id) === String(supportConv.id)
       );
       const lastSupportMessage = supportMessages[supportMessages.length - 1];
       const unreadSupport = getUnreadCount(supportConv.id);
 
-      applyAvatar(pinnedOwnerAvatar, ownerProfile?.avatar_url, 'Mark1z');
+      applyAvatar(pinnedOwnerAvatar, SUPPORT_CHAT_IDENTITY.avatar_url, 'Mark1z Design');
       if (pinnedOwnerName) pinnedOwnerName.textContent = 'Mark1z Design';
-      if (pinnedOwnerTime) pinnedOwnerTime.textContent = ownerProfile?.is_online ? 'онлайн' : getVisibleLastSeen(ownerProfile);
+      if (pinnedOwnerTime) pinnedOwnerTime.textContent = 'официальный чат';
       if (pinnedOwnerPreview) {
         pinnedOwnerPreview.textContent =
           lastSupportMessage?.text ||
@@ -1541,38 +1621,37 @@
 
     if (!list.length) {
       messengerDialogs.innerHTML = '<div class="mkz-card"><p>Чатов пока нет.</p></div>';
-      return;
-    }
+    } else {
+      messengerDialogs.innerHTML = list.map(conv => {
+        const peer = getConversationPeer(conv.id);
+        const lastMessage = [...state.conversationMessages]
+          .filter(m => String(m.conversation_id) === String(conv.id))
+          .pop();
 
-    messengerDialogs.innerHTML = list.map(conv => {
-      const peer = getConversationPeer(conv.id);
-      const lastMessage = [...state.conversationMessages]
-        .filter(m => String(m.conversation_id) === String(conv.id))
-        .pop();
+        const title = peer?.username || 'Личный чат';
+        const avatarUrl = safeUrl(peer?.avatar_url || '');
+        const lastText = lastMessage?.text || lastMessage?.attachment_name || 'Сообщений пока нет';
+        const unread = getUnreadCount(conv.id);
 
-      const title = peer?.username || 'Личный чат';
-      const avatarUrl = safeUrl(peer?.avatar_url || '');
-      const lastText = lastMessage?.text || lastMessage?.attachment_name || 'Сообщений пока нет';
-      const unread = getUnreadCount(conv.id);
-
-      return `
-        <button class="mkz-chat-item ${String(state.currentConversationId) === String(conv.id) ? 'is-active' : ''}" type="button" data-open-conversation="${conv.id}">
-          <div class="mkz-chat-item__avatar" style="${avatarUrl ? `background-image:url('${avatarUrl}')` : ''}">
-            ${avatarUrl ? '' : getInitial(title, 'M')}
-          </div>
-
-          <div class="mkz-chat-item__body">
-            <div class="mkz-chat-item__row">
-              <div class="mkz-chat-item__name">${safeText(title, 'Чат')}</div>
-              <div class="mkz-chat-item__time">${lastMessage ? formatDateTime(lastMessage.created_at) : ''}</div>
+        return `
+          <button class="mkz-chat-item ${String(state.currentConversationId) === String(conv.id) ? 'is-active' : ''}" type="button" data-open-conversation="${conv.id}">
+            <div class="mkz-chat-item__avatar" style="${avatarUrl ? `background-image:url('${avatarUrl}');background-size:cover;background-position:center;` : ''}">
+              ${avatarUrl ? '' : getInitial(title, 'M')}
             </div>
-            <div class="mkz-chat-item__preview">${safeText(lastText, '')}</div>
-          </div>
 
-          ${unread > 0 ? `<div class="mkz-chat-item__badge">${unread}</div>` : ''}
-        </button>
-      `;
-    }).join('');
+            <div class="mkz-chat-item__body">
+              <div class="mkz-chat-item__row">
+                <div class="mkz-chat-item__name">${safeText(title, 'Чат')}</div>
+                <div class="mkz-chat-item__time">${lastMessage ? formatDateTime(lastMessage.created_at) : ''}</div>
+              </div>
+              <div class="mkz-chat-item__preview">${safeText(lastText, '')}</div>
+            </div>
+
+            ${unread > 0 ? `<div class="mkz-chat-item__badge">${unread}</div>` : ''}
+          </button>
+        `;
+      }).join('');
+    }
 
     $$('[data-open-conversation]', messengerDialogs).forEach(btn => {
       btn.addEventListener('click', async () => {
@@ -1592,24 +1671,23 @@
     const conversation = state.conversations.find(c => String(c.id) === String(conversationId));
     const peer = getConversationPeer(conversationId);
     const title = conversation?.is_support ? 'Mark1z Design' : (peer?.username || 'Чат');
-    const supportProfile = getProfileByUserId(OWNER_UID);
 
     applyAvatar(
       messengerTopAvatar,
-      conversation?.is_support ? supportProfile?.avatar_url : peer?.avatar_url,
+      conversation?.is_support ? SUPPORT_CHAT_IDENTITY.avatar_url : peer?.avatar_url,
       title
     );
 
     if (messengerTopName) messengerTopName.textContent = title;
     if (messengerTopSub) {
       messengerTopSub.textContent = conversation?.is_support
-        ? 'Бот-помощник и связь с дизайнером'
+        ? 'Официальный чат бренда и бот-помощник'
         : getVisibleLastSeen(peer);
     }
 
     if (messengerOpenProfileBtn) {
       if (conversation?.is_support) {
-        messengerOpenProfileBtn.dataset.profileId = OWNER_UID;
+        delete messengerOpenProfileBtn.dataset.profileId;
       } else if (peer?.id) {
         messengerOpenProfileBtn.dataset.profileId = peer.id;
       } else {
@@ -1620,17 +1698,17 @@
     const messages = state.conversationMessages.filter(m => String(m.conversation_id) === String(conversationId));
 
     if (messengerMessages) {
-      messengerMessages.innerHTML = messages.length
-        ? messages.map(renderConversationMessage).join('')
-        : `
-          <div class="mkz-messenger-empty">
-            <div class="mkz-messenger-empty__box">
-              <div class="mkz-messenger-empty__icon">✉</div>
-              <h3 class="mkz-messenger-empty__title">Диалог пуст</h3>
-              <p class="mkz-messenger-empty__text">Напишите первое сообщение.</p>
-            </div>
-          </div>
-        `;
+  messengerMessages.innerHTML = messages.length
+    ? messages.map(renderConversationMessage).join('')
+    : `
+      <div class="mkz-messenger-empty">
+        <div class="mkz-messenger-empty__box">
+          <div class="mkz-messenger-empty__icon">✉</div>
+          <h3 class="mkz-messenger-empty__title">Диалог пуст</h3>
+          <p class="mkz-messenger-empty__text">Напишите первое сообщение.</p>
+        </div>
+      </div>
+    `;
 
       messengerMessages.scrollTop = messengerMessages.scrollHeight;
     }
@@ -1675,12 +1753,18 @@
         attachmentPayload = await uploadMessengerAttachment(attachment.file);
       }
 
-      const { error } = await supabaseClient.from('conversation_messages').insert({
+      const isSupportChat = isSupportConversation(state.currentConversationId);
+      const senderMode = isSupportChat && isOwner() ? 'support_brand' : 'profile';
+
+      const insertPayload = {
         conversation_id: state.currentConversationId,
         user_id: state.currentSession.user.id,
+        sender_mode: senderMode,
         text,
         ...attachmentPayload
-      });
+      };
+
+      const { error } = await supabaseClient.from('conversation_messages').insert(insertPayload);
 
       if (error) {
         alert(error.message || 'Не удалось отправить сообщение');
@@ -1692,10 +1776,8 @@
         .update({ updated_at: new Date().toISOString() })
         .eq('id', state.currentConversationId);
 
-      messengerInput.value = '';
+      if (messengerInput) messengerInput.value = '';
       clearMessengerAttachment();
-
-      const isSupportChat = String(state.currentConversationId) === String(state.supportConversationId);
 
       if (isSupportChat && !isOwner()) {
         const supportMessages = state.conversationMessages.filter(
@@ -1704,8 +1786,8 @@
 
         const alreadyAutoAnswered = supportMessages.some(
           m =>
-            String(m.user_id) === String(OWNER_UID) &&
-            String(m.text || '').includes('В ближайшее время вам ответит дизайнер')
+            m.sender_mode === 'support_brand' &&
+            String(m.text || '').includes('В ближайшее время вам ответят')
         );
 
         if (!alreadyAutoAnswered) {
@@ -1713,7 +1795,8 @@
             await supabaseClient.from('conversation_messages').insert({
               conversation_id: state.currentConversationId,
               user_id: OWNER_UID,
-              text: 'Спасибо за сообщение. В ближайшее время вам ответит дизайнер.'
+              sender_mode: 'support_brand',
+              text: 'Спасибо за сообщение. В ближайшее время вам ответят.'
             });
 
             await supabaseClient
@@ -1730,37 +1813,6 @@
     }
   }
 
-  async function handleEditConversationMessage(messageId) {
-    if (!state.currentSession) return;
-
-    const message = state.conversationMessages.find(m => String(m.id) === String(messageId));
-    if (!message) return;
-
-    const isMine = String(message.user_id) === String(state.currentSession.user.id);
-    if (!isMine) {
-      alert('Редактировать можно только свои сообщения');
-      return;
-    }
-
-    const newText = prompt('Новый текст сообщения:', message.text || '');
-    if (newText === null) return;
-
-    const { error } = await supabaseClient
-      .from('conversation_messages')
-      .update({
-        text: newText.trim(),
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', messageId);
-
-    if (error) {
-      alert(error.message || 'Не удалось обновить сообщение');
-      return;
-    }
-
-    await openConversation(state.currentConversationId);
-  }
-
   async function handleDeleteConversationMessage(messageId) {
     if (!state.currentSession) return;
 
@@ -1768,7 +1820,8 @@
     if (!message) return;
 
     const canDelete =
-      String(message.user_id) === String(state.currentSession.user.id) || isOwner();
+      (String(message.user_id) === String(state.currentSession.user.id) && message.sender_mode !== 'support_brand') ||
+      (isOwner() && isSupportConversation(message.conversation_id));
 
     if (!canDelete) {
       alert('Ты не можешь удалить это сообщение');
@@ -1826,27 +1879,70 @@
     }
   }
 
-  async function renderNews() {
+  async function startVoiceRecording() {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      alert('Запись голосовых не поддерживается в этом браузере');
+      return;
+    }
+
     try {
-      const [
-        { data: posts },
-        { data: likes },
-        { data: comments },
-        { data: polls },
-        { data: pollOptions },
-        { data: pollVotes },
-        { data: contests },
-        { data: contestEntries }
-      ] = await Promise.all([
-        supabaseClient.from('news_posts').select('*').order('id', { ascending: false }),
-        supabaseClient.from('news_post_likes').select('*'),
-        supabaseClient.from('news_comments').select('*').order('id', { ascending: true }),
-        supabaseClient.from('news_polls').select('*'),
-        supabaseClient.from('news_poll_options').select('*'),
-        supabaseClient.from('news_poll_votes').select('*'),
-        supabaseClient.from('contests').select('*'),
-        supabaseClient.from('contest_entries').select('*')
-      ]);
+      state.voiceStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      state.mediaChunks = [];
+      state.mediaRecorder = new MediaRecorder(state.voiceStream);
+
+      state.mediaRecorder.ondataavailable = e => {
+        if (e.data && e.data.size > 0) {
+          state.mediaChunks.push(e.data);
+        }
+      };
+
+      state.mediaRecorder.onstop = async () => {
+        const blob = new Blob(state.mediaChunks, { type: 'audio/webm' });
+        const file = new File([blob], `voice_${Date.now()}.webm`, { type: 'audio/webm' });
+        state.pendingMessengerAttachment = { file, kind: 'voice' };
+        renderMessengerAttachmentMeta();
+
+        if (state.voiceStream) {
+          state.voiceStream.getTracks().forEach(track => track.stop());
+          state.voiceStream = null;
+        }
+      };
+
+      state.mediaRecorder.start();
+      if (messengerAttachMeta) messengerAttachMeta.textContent = 'Идёт запись голосового...';
+    } catch (err) {
+      console.error(err);
+      alert('Не удалось начать запись голосового');
+    }
+  }
+
+  function stopVoiceRecording() {
+    if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') {
+      state.mediaRecorder.stop();
+    }
+  }
+
+  async function renderNews() {
+  try {
+    const [
+      { data: posts },
+      { data: likes },
+      { data: comments },
+      { data: polls },
+      { data: pollOptions },
+      { data: pollVotes },
+      { data: contests },
+      { data: contestEntries }
+    ] = await Promise.all([
+      supabaseClient.from('news_posts').select('*').order('id', { ascending: false }),
+      supabaseClient.from('news_post_likes').select('*'),
+      supabaseClient.from('news_comments').select('*').order('id', { ascending: true }),
+      supabaseClient.from('news_polls').select('*'),
+      supabaseClient.from('news_poll_options').select('*'),
+      supabaseClient.from('news_poll_votes').select('*'),
+      supabaseClient.from('contests').select('*'),
+      supabaseClient.from('contest_entries').select('*')
+    ]);
 
       state.newsPosts = (posts || []).sort((a, b) => {
         const pinDiff = Number(!!b.is_pinned) - Number(!!a.is_pinned);
@@ -3270,7 +3366,7 @@
       closeReviewPopup.addEventListener('click', hideReviewPopup);
     }
 
-        if (reviewPopupBackdrop) {
+    if (reviewPopupBackdrop) {
       reviewPopupBackdrop.addEventListener('click', hideReviewPopup);
     }
 
@@ -3488,37 +3584,43 @@
     }
 
     if (openProfileMessengerBtn) {
-      openProfileMessengerBtn.addEventListener('click', async () => {
-        if (!state.currentSession) {
-          alert('Сначала войди в аккаунт');
-          openScreen('account');
-          return;
-        }
-
-        if (!state.openedProfile?.id) return;
-
-        const targetId = String(state.openedProfile.id);
-        const myId = String(state.currentSession.user.id);
-
-        if (targetId === myId) {
-          openScreen('messenger');
-          await renderMessengerDialogs();
-          return;
-        }
-
-        const conversationId = await findOrCreateDirectConversation(targetId);
-
-        if (!conversationId) {
-          alert('Не удалось открыть чат');
-          return;
-        }
-
-        openScreen('messenger');
-        await renderMessengerDialogs();
-        await openConversation(conversationId);
-      });
+  openProfileMessengerBtn.addEventListener('click', async () => {
+    if (!state.currentSession) {
+      alert('Сначала войди в аккаунт');
+      openScreen('account');
+      return;
     }
 
+    if (!state.openedProfile?.id) {
+      alert('Профиль не найден');
+      return;
+    }
+
+    const targetId = String(state.openedProfile.id);
+    const myId = String(state.currentSession.user.id);
+
+    if (targetId === myId) {
+      openScreen('messenger');
+      await renderMessengerDialogs();
+      if (state.supportConversationId) {
+        await openConversation(state.supportConversationId);
+      }
+      return;
+    }
+
+    const conversationId = await findOrCreateDirectConversation(targetId);
+
+    if (!conversationId) {
+      alert('Не удалось открыть чат');
+      console.error('Conversation was not created for target:', targetId);
+      return;
+    }
+
+    openScreen('messenger');
+    await renderMessengerDialogs();
+    await openConversation(conversationId);
+  });
+}
     if (messengerSearch) {
       messengerSearch.addEventListener('input', async () => {
         await renderMessengerDialogs();
@@ -3571,6 +3673,18 @@
       });
     }
 
+    if (messengerVoiceBtn) {
+      messengerVoiceBtn.addEventListener('click', async () => {
+        await startVoiceRecording();
+      });
+    }
+
+    if (messengerVoiceStopBtn) {
+      messengerVoiceStopBtn.addEventListener('click', () => {
+        stopVoiceRecording();
+      });
+    }
+
     if (messengerRefreshBtn) {
       messengerRefreshBtn.addEventListener('click', async () => {
         await fetchMessengerData();
@@ -3607,12 +3721,6 @@
           return;
         }
 
-        const editBtn = e.target.closest('[data-edit-message]');
-        if (editBtn) {
-          await handleEditConversationMessage(editBtn.dataset.editMessage);
-          return;
-        }
-
         const deleteBtn = e.target.closest('[data-delete-message]');
         if (deleteBtn) {
           await handleDeleteConversationMessage(deleteBtn.dataset.deleteMessage);
@@ -3646,7 +3754,7 @@
       const deleteReplyBtn = e.target.closest('[data-delete-review-reply]');
       if (deleteReplyBtn) {
         e.stopPropagation();
-        await handleDeleteReviewReply(deleteReplyBtn.dataset.deleteReviewReply);
+        await handleDeleteReviewReply(deleteBtn?.dataset.deleteReviewReply || deleteReplyBtn.dataset.deleteReviewReply);
         return;
       }
 
@@ -3723,10 +3831,10 @@
               user_id: state.currentSession.user.id
             });
 
-          if (error) {
-            alert(error.message || 'Не удалось поставить лайк');
-            return;
-          }
+            if (error) {
+              alert(error.message || 'Не удалось поставить лайк');
+              return;
+            }
         }
 
         await renderNews();
@@ -3792,5 +3900,6 @@
       renderMessengerDialogs()
     ]);
   })();
+})();
 })();
 </script>
